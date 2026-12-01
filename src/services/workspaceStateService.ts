@@ -34,6 +34,8 @@ export interface WorkspaceState {
   sftoolStubConfigPath?: string;
   // Flash 是否以 sftool 兼容模式运行
   flashCompatibilityMode?: boolean;
+  // 生成 codebase_index.json 时 compile_commands.json 的内容哈希（key: 构建目录相对路径）
+  codebaseIndexMarkerHashes?: Record<string, string>;
 }
 
 // 工作区状态的 key 常量
@@ -52,6 +54,7 @@ export const WORKSPACE_STATE_KEYS = {
   SFTOOL_STUB_PATH: 'sftoolStubPath',
   SFTOOL_STUB_CONFIG_PATH: 'sftoolStubConfigPath',
   FLASH_COMPATIBILITY_MODE: 'flashCompatibilityMode',
+  CODEBASE_INDEX_MARKER_HASHES: 'codebaseIndexMarkerHashes',
 } as const;
 
 // 默认值
@@ -70,6 +73,7 @@ const DEFAULT_VALUES: Required<WorkspaceState> = {
   sftoolStubPath: '',
   sftoolStubConfigPath: '',
   flashCompatibilityMode: false,
+  codebaseIndexMarkerHashes: {},
 };
 
 /**
@@ -149,6 +153,7 @@ export class WorkspaceStateService {
       sftoolStubPath: this.get('sftoolStubPath'),
       sftoolStubConfigPath: this.get('sftoolStubConfigPath'),
       flashCompatibilityMode: this.get('flashCompatibilityMode'),
+      codebaseIndexMarkerHashes: this.get('codebaseIndexMarkerHashes'),
     };
   }
 

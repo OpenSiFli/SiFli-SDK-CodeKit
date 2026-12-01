@@ -6,6 +6,7 @@ import { BoardService } from './boardService';
 import { BuildTaskService } from './buildTaskService';
 import { ClangdService } from './clangdService';
 import { ConfigService } from './configService';
+import { SdkDependencyIndexService } from './sdkDependencyIndexService';
 import { SerialPortService } from './serialPortService';
 import { TerminalService } from './terminalService';
 
@@ -28,6 +29,8 @@ export type BuildTaskExecutionResult = {
   background?: boolean;
   runId?: string;
   message?: string;
+  /** 因上一次构建失败而跳过执行 */
+  skipped?: boolean;
 };
 
 export class BuildExecutionService {
@@ -324,16 +327,28 @@ export class BuildExecutionService {
       commandLine: command,
       waitForExit,
       runId: options?.runId,
+      // 上一次构建失败时不再生成索引：scons --target=json 不编译源码，照样会退出 0，
+      // 反而会把构建失败掩盖成一次"成功"的索引刷新。
+      skipIfPreviousBuildFailed: true,
     });
     const exitCode = taskResult.exitCode;
+    const success = !taskResult.skipped && (exitCode === undefined || exitCode === 0);
+    if (success) {
+      // 记下这次索引对应的编译数据库哈希，避免下次构建把它又判成过期
+      SdkDependencyIndexService.getInstance().recordCurrentMarkerHash(selectedBoardName);
+    }
 
     return {
-      success: exitCode === undefined || exitCode === 0,
+      success,
       taskName: TASK_NAMES.GENERATE_CODEBASE_INDEX,
       exitCode,
       command,
       background: taskResult.background,
       runId: options?.runId,
+      skipped: taskResult.skipped,
+      message: taskResult.skipped
+        ? vscode.l10n.t('Skipped generating codebase_index.json because the previous build failed.')
+        : undefined,
     };
   }
 
