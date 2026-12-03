@@ -2,12 +2,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { CODEBASE_INDEX_JSON_FILE } from '../constants';
+import { computeContentHash, isCodebaseIndexStale } from '../utils/codebaseIndexFreshnessUtils';
 import { isFile, readJsonFile } from '../utils/fileUtils';
 import { getProjectInfo } from '../utils/projectUtils';
 import { BoardService } from './boardService';
 import { ConfigService } from './configService';
 import { GitService } from './gitService';
 import { LogService } from './logService';
+import { WorkspaceStateService } from './workspaceStateService';
 
 export type SdkDependencyFileKind = 'source' | 'header';
 
@@ -71,6 +73,8 @@ export interface SdkDependencySnapshot {
   workspaceRoot?: string;
   indexPath?: string;
   manifestMtimeMs?: number;
+  /** compile_commands.json 的最新 mtime，用于判断过期标记来自哪一次构建 */
+  freshnessMarkerMtimeMs?: number;
   shouldAutoGenerate?: boolean;
   autoGenerateKey?: string;
   projects: SdkDependencyProjectEntries[];
@@ -182,13 +186,16 @@ export class SdkDependencyIndexService {
     }
 
     const manifestMtimeMs = fs.statSync(indexPath).mtimeMs;
-    const buildFolderPath = path.join(projectInfo.workspaceRoot, this.boardService.getBuildTargetFolder(boardName));
+    const buildFolder = this.boardService.getBuildTargetFolder(boardName);
+    const buildFolderPath = path.join(projectInfo.workspaceRoot, buildFolder);
     const freshnessMarkerMtimeMs = this.getFreshnessMarkerMtime(buildFolderPath);
-    const isStale = freshnessMarkerMtimeMs !== undefined && freshnessMarkerMtimeMs > manifestMtimeMs;
+    // 缓存键只用 mtime：内容变化必然伴随 mtime 变化，避免每次取快照都重读编译数据库
     const cacheKey = `ready:${projectInfo.workspaceRoot}:${boardName}:${currentSdkPath}:${manifestMtimeMs}:${freshnessMarkerMtimeMs ?? 'none'}`;
     if (this.cachedKey === cacheKey && this.cachedSnapshot) {
       return this.cachedSnapshot;
     }
+
+    const isStale = this.resolveIndexStaleness(buildFolder, buildFolderPath, manifestMtimeMs, freshnessMarkerMtimeMs);
 
     const manifest = readJsonFile<CodebaseIndexManifest>(indexPath);
     if (!manifest || !Array.isArray(manifest.projects)) {
@@ -236,6 +243,7 @@ export class SdkDependencyIndexService {
         workspaceRoot: projectInfo.workspaceRoot,
         indexPath,
         manifestMtimeMs,
+        freshnessMarkerMtimeMs,
         shouldAutoGenerate: isStale,
         autoGenerateKey: isStale
           ? `stale:${projectInfo.workspaceRoot}:${boardName}:${manifestMtimeMs}:${freshnessMarkerMtimeMs}`
@@ -437,10 +445,7 @@ export class SdkDependencyIndexService {
   }
 
   private getFreshnessMarkerMtime(buildFolderPath: string): number | undefined {
-    const markerPaths = [
-      path.join(buildFolderPath, 'compile_commands.json'),
-      path.join(buildFolderPath, 'bootloader', 'compile_commands.json'),
-    ];
+    const markerPaths = this.getFreshnessMarkerPaths(buildFolderPath);
 
     let latestMtimeMs: number | undefined;
     for (const markerPath of markerPaths) {
@@ -454,5 +459,100 @@ export class SdkDependencyIndexService {
     }
 
     return latestMtimeMs;
+  }
+
+  private getFreshnessMarkerPaths(buildFolderPath: string): string[] {
+    return [
+      path.join(buildFolderPath, 'compile_commands.json'),
+      path.join(buildFolderPath, 'bootloader', 'compile_commands.json'),
+    ];
+  }
+
+  /**
+   * 编译数据库的内容哈希。scons 每次构建都会重写 compile_commands.json，
+   * 但只有增删源文件或改编译选项时内容才会变，所以用内容判断过期更准。
+   */
+  private getFreshnessMarkerHash(buildFolderPath: string): string | undefined {
+    let hasMarker = false;
+    const contents = this.getFreshnessMarkerPaths(buildFolderPath).map(markerPath => {
+      if (!fs.existsSync(markerPath)) {
+        return undefined;
+      }
+      hasMarker = true;
+      try {
+        return fs.readFileSync(markerPath, 'utf8');
+      } catch (error) {
+        this.logService.warn(`Failed to read ${markerPath}: ${String(error)}`);
+        return undefined;
+      }
+    });
+    return hasMarker ? computeContentHash(contents) : undefined;
+  }
+
+  /**
+   * 索引刚生成完，记下当前编译数据库的哈希，避免下次构建又把它判成过期。
+   */
+  public recordCurrentMarkerHash(boardName: string): void {
+    const projectInfo = getProjectInfo();
+    if (!projectInfo) {
+      return;
+    }
+    const buildFolder = this.boardService.getBuildTargetFolder(boardName);
+    const buildFolderPath = path.join(projectInfo.workspaceRoot, buildFolder);
+    this.rememberFreshnessMarkerHash(buildFolder, this.getFreshnessMarkerHash(buildFolderPath));
+  }
+
+  private resolveIndexStaleness(
+    buildFolder: string,
+    buildFolderPath: string,
+    indexMtimeMs: number,
+    freshnessMarkerMtimeMs: number | undefined
+  ): boolean {
+    if (freshnessMarkerMtimeMs === undefined || freshnessMarkerMtimeMs <= indexMtimeMs) {
+      // 索引不比编译数据库旧，记一份当前内容的哈希，供下次构建比较
+      this.rememberFreshnessMarkerHash(buildFolder, this.getFreshnessMarkerHash(buildFolderPath));
+      return false;
+    }
+
+    const markerHash = this.getFreshnessMarkerHash(buildFolderPath);
+    const isStale = isCodebaseIndexStale({
+      indexMtimeMs,
+      freshnessMarkerMtimeMs,
+      currentMarkerHash: markerHash,
+      recordedMarkerHash: this.getRecordedFreshnessMarkerHash(buildFolder),
+    });
+    if (!isStale) {
+      this.rememberFreshnessMarkerHash(buildFolder, markerHash);
+    }
+    return isStale;
+  }
+
+  private getRecordedFreshnessMarkerHash(buildFolder: string): string | undefined {
+    try {
+      return WorkspaceStateService.getInstance().get('codebaseIndexMarkerHashes')?.[buildFolder];
+    } catch (error) {
+      this.logService.warn(`Failed to read compile_commands.json hash: ${String(error)}`);
+      return undefined;
+    }
+  }
+
+  /**
+   * 记录"这份 codebase_index.json 对应哪一版 compile_commands.json"。
+   * 只在索引确认不过期时调用，这样同一份编译数据库不会被反复触发重新生成。
+   */
+  private rememberFreshnessMarkerHash(buildFolder: string, markerHash: string | undefined): void {
+    if (!markerHash) {
+      return;
+    }
+    try {
+      const workspaceStateService = WorkspaceStateService.getInstance();
+      const hashes = workspaceStateService.get('codebaseIndexMarkerHashes') ?? {};
+      if (hashes[buildFolder] === markerHash) {
+        return;
+      }
+      void workspaceStateService.set('codebaseIndexMarkerHashes', { ...hashes, [buildFolder]: markerHash });
+    } catch (error) {
+      this.logService.warn(`Failed to remember compile_commands.json hash: ${String(error)}`);
+    }
   }
 }

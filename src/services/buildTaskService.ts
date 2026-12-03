@@ -12,6 +12,7 @@ import {
   resolvePowerShellExecutable,
 } from '../utils/powerShellUtils';
 import { resolveBuildLogLinks, type BuildLogLink } from '../utils/buildLogLinks';
+import { shouldSkipQueuedTask, type FinishedBuildInfo } from '../utils/buildTaskGateUtils';
 import { formatBuildLogText } from '../utils/buildLogText';
 import { getProjectInfo } from '../utils/projectUtils';
 import { ConfigService } from './configService';
@@ -63,19 +64,28 @@ export interface RunShellTaskOptions {
   waitForExit?: boolean;
   timeoutMs?: number;
   runId?: string;
+  /** 排在上一次构建失败之后时直接跳过，不再执行命令 */
+  skipIfPreviousBuildFailed?: boolean;
 }
 
 export interface RunTaskResult {
   taskId: string;
   exitCode?: number;
   background: boolean;
+  /** 因上一次构建失败而被跳过 */
+  skipped?: boolean;
 }
 
 interface QueuedTask {
   task: BuildTaskRecord;
   options: RunShellTaskOptions;
-  resolve: (exitCode: number | undefined) => void;
+  resolve: (result: QueuedTaskResult) => void;
   reject: (error: Error) => void;
+}
+
+interface QueuedTaskResult {
+  exitCode?: number;
+  skipped?: boolean;
 }
 
 interface CachedEnvironment {
@@ -102,6 +112,7 @@ export class BuildTaskService {
   private readonly _onDidChangeTasks = new vscode.EventEmitter<BuildTaskChangeEvent>();
   private cachedEnvironment?: CachedEnvironment;
   private running = false;
+  private lastFinishedBuild?: FinishedBuildInfo;
   private viewLogSequence = 0;
 
   public readonly onDidChangeTasks = this._onDidChangeTasks.event;
@@ -126,6 +137,21 @@ export class BuildTaskService {
 
   public getTasks(): BuildTaskRecord[] {
     return Array.from(this.tasks.values()).sort((left, right) => right.queuedAt.localeCompare(left.queuedAt));
+  }
+
+  /**
+   * 是否有指定类型的任务正在排队或运行。
+   */
+  public hasPendingTasks(taskName?: TaskName): boolean {
+    if (this.queue.some(item => taskName === undefined || item.options.taskName === taskName)) {
+      return true;
+    }
+    for (const task of this.tasks.values()) {
+      if (task.status === 'running' && (taskName === undefined || task.taskName === taskName)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public getViewLogs(): BuildTaskViewLogEntry[] {
@@ -181,7 +207,7 @@ export class BuildTaskService {
     const task = this.createTask(options.taskName, options.title ?? options.taskName, options.commandLine, options.cwd);
     this.appendTaskLog(task.id, `Queued: ${options.commandLine}`);
 
-    const completion = new Promise<number | undefined>((resolve, reject) => {
+    const completion = new Promise<QueuedTaskResult>((resolve, reject) => {
       this.queue.push({ task, options, resolve, reject });
       this.fireTaskStateChanged();
       this.drainQueue();
@@ -197,10 +223,11 @@ export class BuildTaskService {
       };
     }
 
-    const exitCode = await completion;
+    const result = await completion;
     return {
       taskId: task.id,
-      exitCode,
+      exitCode: result.exitCode,
+      skipped: result.skipped,
       background: false,
     };
   }
@@ -294,6 +321,14 @@ export class BuildTaskService {
     task.startedAt = new Date().toISOString();
     this.fireTaskStateChanged();
 
+    if (shouldSkipQueuedTask(options.skipIfPreviousBuildFailed, this.lastFinishedBuild)) {
+      const message = vscode.l10n.t('Skipped because the previous build failed: {0}', task.title);
+      this.appendTaskLog(task.id, message, 'warn');
+      this.finishTask(task.id, 'failed', undefined, message);
+      queued.resolve({ exitCode: undefined, skipped: true });
+      return;
+    }
+
     try {
       const cwd = options.cwd ?? this.resolveProjectCwd();
       task.cwd = cwd;
@@ -306,7 +341,7 @@ export class BuildTaskService {
       const env = await this.resolveEnvironment(cwd, task.id);
       const exitCode = await this.spawnShellCommand(task.id, options.commandLine, cwd, env, options.timeoutMs);
       this.finishTask(task.id, exitCode === 0 ? 'succeeded' : 'failed', exitCode);
-      queued.resolve(exitCode);
+      queued.resolve({ exitCode });
     } catch (error) {
       const message = this.getErrorMessage(error);
       this.appendTaskLog(task.id, message, 'error');
@@ -571,6 +606,13 @@ export class BuildTaskService {
     task.finishedAt = new Date().toISOString();
     task.exitCode = exitCode;
     task.error = error;
+    if (task.taskName === TASK_NAMES.BUILD && (status === 'succeeded' || status === 'failed')) {
+      this.lastFinishedBuild = {
+        taskName: task.taskName,
+        status,
+        finishedAt: task.finishedAt,
+      };
+    }
     const exitText =
       exitCode === undefined ? vscode.l10n.t('no exit code') : vscode.l10n.t('exit code {0}', String(exitCode));
     this.appendTaskLog(

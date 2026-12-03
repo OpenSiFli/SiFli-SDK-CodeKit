@@ -1,7 +1,8 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { SIFLI_PROJECT_CONTEXT_KEY } from '../constants';
+import { SIFLI_PROJECT_CONTEXT_KEY, TASK_NAMES } from '../constants';
 import { BuildCommands } from '../commands/buildCommands';
+import { BuildTaskService } from '../services/buildTaskService';
 import {
   SdkDependencyEntry,
   SdkDependencyIndexService,
@@ -9,6 +10,7 @@ import {
   SdkDependencySnapshot,
 } from '../services/sdkDependencyIndexService';
 import { WorkspaceStateService, WORKSPACE_STATE_KEYS } from '../services/workspaceStateService';
+import { shouldAutoGenerateCodebaseIndex } from '../utils/buildTaskGateUtils';
 import { getProjectInfo } from '../utils/projectUtils';
 
 type DependencyNodeKind = 'state' | 'project' | 'folder' | 'file' | 'unresolved-group';
@@ -380,6 +382,9 @@ export class SdkDependencyExplorerManager {
   private compileCommandsWatcher?: vscode.FileSystemWatcher;
   private readonly attemptedAutoGenerateKeys = new Set<string>();
   private activeAutoGenerateKey?: string;
+  /** 最近一次 Build 失败的时间戳，用于避免失败构建后再跑一次 --target=json */
+  private lastBuildFailedAt?: number;
+  private handledBuildTaskId?: string;
 
   private constructor() {
     this.provider = new SdkDependencyExplorerProvider();
@@ -444,6 +449,13 @@ export class SdkDependencyExplorerManager {
     });
     context.subscriptions.push(visibilityListener);
 
+    const buildTaskListener = BuildTaskService.getInstance().onDidChangeTasks(event => {
+      if (event.type === 'state') {
+        this.handleBuildTaskStateChange();
+      }
+    });
+    context.subscriptions.push(buildTaskListener);
+
     this.registerFileWatcher(context);
     void this.maybeAutoGenerate();
     void this.revealActiveEditor(vscode.window.activeTextEditor);
@@ -466,7 +478,14 @@ export class SdkDependencyExplorerManager {
   private async maybeAutoGenerate(): Promise<void> {
     const snapshot = await this.dependencyIndexService.getSnapshot();
     const autoGenerateKey = snapshot.autoGenerateKey;
-    if (!snapshot.shouldAutoGenerate || !autoGenerateKey) {
+    const shouldGenerate = shouldAutoGenerateCodebaseIndex({
+      shouldAutoGenerate: snapshot.shouldAutoGenerate === true,
+      autoGenerateKey,
+      freshnessMarkerMtimeMs: snapshot.freshnessMarkerMtimeMs,
+      hasPendingBuild: BuildTaskService.getInstance().hasPendingTasks(TASK_NAMES.BUILD),
+      lastBuildFailedAt: this.lastBuildFailedAt,
+    });
+    if (!shouldGenerate || !autoGenerateKey) {
       return;
     }
 
@@ -491,6 +510,28 @@ export class SdkDependencyExplorerManager {
       if (this.activeAutoGenerateKey === autoGenerateKey) {
         this.activeAutoGenerateKey = undefined;
       }
+    }
+  }
+
+  /**
+   * 构建任务结束时同步自动生成开关：
+   * 构建失败后记下时间戳，避免被失败构建自己写出的 compile_commands.json 触发一次 --target=json；
+   * 构建成功后清掉时间戳，并在队列空闲时按需生成一次。
+   */
+  private handleBuildTaskStateChange(): void {
+    const latestBuild = BuildTaskService.getInstance()
+      .getTasks()
+      .find(task => task.taskName === TASK_NAMES.BUILD);
+    if (!latestBuild || !latestBuild.finishedAt || latestBuild.id === this.handledBuildTaskId) {
+      return;
+    }
+    this.handledBuildTaskId = latestBuild.id;
+
+    if (latestBuild.status === 'succeeded') {
+      this.lastBuildFailedAt = undefined;
+      void this.maybeAutoGenerate();
+    } else if (latestBuild.status === 'failed') {
+      this.lastBuildFailedAt = Date.now();
     }
   }
 
