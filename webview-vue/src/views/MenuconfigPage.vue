@@ -151,84 +151,103 @@
           </div>
         </div>
 
-        <div v-if="contentNodes.length === 0" class="px-4 py-12 text-center text-vscode-input-placeholder">
+        <div v-if="contentRows.length === 0" class="px-4 py-12 text-center text-vscode-input-placeholder">
           {{ t('menuconfig.empty.noConfigMatches') }}
         </div>
 
         <div v-else class="divide-y divide-vscode-panel-border">
           <article
-            v-for="node in contentNodes"
-            :key="node.id"
-            class="grid gap-3 px-4 py-3 md:grid-cols-[minmax(0,1fr)_260px]"
-            :class="node.visible ? '' : 'opacity-55'"
-            @click="showDetail(node.id)"
+            v-for="row in contentRows"
+            :key="row.key"
+            class="px-4 py-3"
+            :class="row.visible ? '' : 'opacity-55'"
+            @click="showDetail(row.detailId)"
           >
-            <div class="min-w-0">
-              <div class="flex flex-wrap items-center gap-2">
-                <button class="truncate text-left font-medium hover:underline" @click.stop="showDetail(node.id)">
-                  {{ node.prompt }}
-                </button>
-                <span v-if="node.symbol" class="font-mono text-xs text-vscode-input-placeholder">{{
-                  node.symbol
-                }}</span>
-                <span v-if="!node.editable && isConfigurable(node)" class="text-xs text-vscode-input-placeholder">
-                  {{ t('menuconfig.fields.readOnly') }}
-                </span>
+            <div class="grid gap-3 md:grid-cols-[minmax(0,1fr)_260px]">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <button class="truncate text-left font-medium hover:underline" @click.stop="showDetail(row.detailId)">
+                    {{ row.prompt }}
+                  </button>
+                  <span v-if="row.symbol" class="font-mono text-xs text-vscode-input-placeholder">{{
+                    row.symbol
+                  }}</span>
+                  <span
+                    v-if="row.kind === 'node' && !row.editable && !!row.symbol"
+                    class="text-xs text-vscode-input-placeholder"
+                  >
+                    {{ t('menuconfig.fields.readOnly') }}
+                  </span>
+                </div>
+                <p v-if="row.dependsOn" class="mt-1 truncate text-xs text-vscode-input-placeholder">
+                  {{ t('menuconfig.fields.dependsOn', { expression: row.dependsOn }) }}
+                </p>
               </div>
-              <p v-if="node.dependsOn" class="mt-1 truncate text-xs text-vscode-input-placeholder">
-                {{ t('menuconfig.fields.dependsOn', { expression: node.dependsOn }) }}
-              </p>
+
+              <div v-if="row.node" class="flex items-center justify-end">
+                <template v-if="isBool(row.node)">
+                  <label class="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      :checked="nodeValue(row.node) === 'y'"
+                      :disabled="!canToggleBool(row.node) || store.saving"
+                      @change="handleBoolChange(row.node, $event)"
+                    />
+                    <span>{{
+                      nodeValue(row.node) === 'y' ? t('menuconfig.values.enabled') : t('menuconfig.values.disabled')
+                    }}</span>
+                  </label>
+                </template>
+
+                <template v-else-if="isTristate(row.node)">
+                  <select
+                    class="w-full border border-vscode-input-border bg-vscode-input-background px-2 py-1.5 text-sm"
+                    :value="nodeValue(row.node)"
+                    :disabled="!row.node.editable || store.saving"
+                    @change="handleSelectChange(row.node, $event)"
+                  >
+                    <option v-for="value in row.node.assignable" :key="value" :value="value">{{ value }}</option>
+                  </select>
+                </template>
+
+                <template v-else-if="isTextValue(row.node)">
+                  <input
+                    class="w-full border border-vscode-input-border bg-vscode-input-background px-2 py-1.5 text-sm"
+                    :value="nodeValue(row.node)"
+                    :disabled="!row.node.editable || store.saving"
+                    @change="handleTextChange(row.node, $event)"
+                  />
+                </template>
+
+                <span v-else class="text-sm text-vscode-input-placeholder">{{ row.node.value }}</span>
+              </div>
             </div>
 
-            <div class="flex items-center justify-end">
-              <template v-if="node.kind === 'choice'">
-                <select
-                  class="w-full border border-vscode-input-border bg-vscode-input-background px-2 py-1.5 text-sm"
-                  :value="node.value"
-                  :disabled="!node.editable || store.saving"
-                  @change="handleChoiceSelect($event)"
-                >
-                  <option v-for="child in choiceOptions(node)" :key="child.symbol" :value="child.symbol">
-                    {{ child.prompt }}
-                  </option>
-                </select>
-              </template>
-
-              <template v-else-if="isBool(node)">
-                <label class="flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    :checked="nodeValue(node) === 'y'"
-                    :disabled="!canToggleBool(node) || store.saving"
-                    @change="handleBoolChange(node, $event)"
-                  />
-                  <span>{{
-                    nodeValue(node) === 'y' ? t('menuconfig.values.enabled') : t('menuconfig.values.disabled')
-                  }}</span>
-                </label>
-              </template>
-
-              <template v-else-if="isTristate(node)">
-                <select
-                  class="w-full border border-vscode-input-border bg-vscode-input-background px-2 py-1.5 text-sm"
-                  :value="nodeValue(node)"
-                  :disabled="!node.editable || store.saving"
-                  @change="handleSelectChange(node, $event)"
-                >
-                  <option v-for="value in node.assignable" :key="value" :value="value">{{ value }}</option>
-                </select>
-              </template>
-
-              <template v-else-if="isTextValue(node)">
+            <div
+              v-if="row.kind === 'choice'"
+              class="mt-2 space-y-1 pl-1"
+              role="radiogroup"
+              :aria-label="row.prompt"
+            >
+              <p v-if="row.options.length === 0" class="text-sm text-vscode-input-placeholder">
+                {{ t('menuconfig.values.noChoiceOptions') }}
+              </p>
+              <label
+                v-for="option in row.options"
+                :key="option.symbol"
+                class="flex items-center gap-2 text-sm"
+                :class="isChoiceOptionDisabled(row, option) ? 'cursor-not-allowed opacity-55' : 'cursor-pointer'"
+              >
                 <input
-                  class="w-full border border-vscode-input-border bg-vscode-input-background px-2 py-1.5 text-sm"
-                  :value="nodeValue(node)"
-                  :disabled="!node.editable || store.saving"
-                  @change="handleTextChange(node, $event)"
+                  type="radio"
+                  :name="`menuconfig-choice-${row.key}`"
+                  :checked="isChoiceOptionSelected(row, option)"
+                  :disabled="isChoiceOptionDisabled(row, option)"
+                  @change="selectChoiceOption(row, option)"
                 />
-              </template>
-
-              <span v-else class="text-sm text-vscode-input-placeholder">{{ node.value }}</span>
+                <span class="min-w-0 truncate">{{ option.prompt }}</span>
+                <span class="font-mono text-[11px] text-vscode-input-placeholder">{{ option.symbol }}</span>
+              </label>
             </div>
           </article>
         </div>
@@ -303,6 +322,12 @@ import { useI18n } from 'vue-i18n';
 import BaseButton from '@/components/common/BaseButton.vue';
 import { useKconfigStore } from '@/stores/kconfig';
 import type { KconfigNode } from '@/types';
+import {
+  buildChoiceParentMap,
+  buildContentRows,
+  resolveChoiceSelection,
+  type ContentRow,
+} from '@/utils/menuconfigContentRows';
 
 interface TreeRow {
   node: KconfigNode;
@@ -339,14 +364,24 @@ const contentTitle = computed(() => {
   return selectedNode.value?.prompt ?? t('menuconfig.search.allConfig');
 });
 
-const contentNodes = computed<KconfigNode[]>(() => {
+const choiceParents = computed(() => buildChoiceParentMap(snapshot.value?.nodes ?? []));
+
+function resolveGroupValue(node: KconfigNode): string {
+  if (node.kind === 'choice') {
+    return resolveChoiceSelection(node.children, store.changes);
+  }
+  return nodeValue(node);
+}
+
+const contentRows = computed<ContentRow[]>(() => {
+  const build = (nodes: KconfigNode[]) => buildContentRows(nodes, choiceParents.value, resolveGroupValue);
   if (searchNeedle.value) {
-    return store.flatNodes.filter(node => isConfigurable(node) && matchesNode(node, searchNeedle.value));
+    return build(store.flatNodes.filter(node => isConfigurable(node) && matchesNode(node, searchNeedle.value)));
   }
   if (selectedNode.value) {
-    return selectedNode.value.children.length > 0 ? selectedNode.value.children : [selectedNode.value];
+    return build(selectedNode.value.children.length > 0 ? selectedNode.value.children : [selectedNode.value]);
   }
-  return snapshot.value?.nodes ?? [];
+  return build(snapshot.value?.nodes ?? []);
 });
 
 onMounted(() => {
@@ -553,8 +588,19 @@ function canToggleBool(node: KconfigNode): boolean {
   return canAssignValue(node, nodeValue(node) === 'y' ? 'n' : 'y');
 }
 
-function choiceOptions(node: KconfigNode): KconfigNode[] {
-  return node.children.filter(child => child.symbol && child.visible);
+function isChoiceOptionSelected(row: ContentRow, option: KconfigNode): boolean {
+  return resolveChoiceSelection(row.options, store.changes) === option.symbol;
+}
+
+function isChoiceOptionDisabled(row: ContentRow, option: KconfigNode): boolean {
+  return store.saving || !row.editable || !option.visible;
+}
+
+function selectChoiceOption(row: ContentRow, option: KconfigNode) {
+  if (!option.symbol || isChoiceOptionSelected(row, option)) {
+    return;
+  }
+  store.setChange(option.symbol, 'y');
 }
 
 function handleBoolChange(node: KconfigNode, event: Event) {
@@ -571,13 +617,6 @@ function handleSelectChange(node: KconfigNode, event: Event) {
 
 function handleTextChange(node: KconfigNode, event: Event) {
   store.setChange(node.symbol, (event.target as HTMLInputElement).value);
-}
-
-function handleChoiceSelect(event: Event) {
-  const symbol = (event.target as HTMLSelectElement).value;
-  if (symbol) {
-    store.setChange(symbol, 'y');
-  }
 }
 
 function compactPath(filePath: string): string {

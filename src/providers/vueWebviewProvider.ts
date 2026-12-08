@@ -508,11 +508,11 @@ export class VueWebviewProvider {
         break;
 
       case 'getKconfigSnapshot':
-        await this.handleGetKconfigSnapshot(webview);
+        await this.handleGetKconfigSnapshot(webview, message.requestId);
         break;
 
       case 'previewKconfigChanges':
-        await this.handlePreviewKconfigChanges((message.changes ?? []) as KconfigChange[], webview);
+        await this.handlePreviewKconfigChanges((message.changes ?? []) as KconfigChange[], webview, message.requestId);
         break;
 
       case 'saveKconfigChanges':
@@ -669,27 +669,33 @@ export class VueWebviewProvider {
     });
   }
 
-  private async handleGetKconfigSnapshot(webview: vscode.Webview): Promise<void> {
+  private async handleGetKconfigSnapshot(webview: vscode.Webview, requestId: number): Promise<void> {
     try {
       const snapshot = await this.kconfigService.getSnapshot();
       webview.postMessage({
         command: 'kconfigSnapshot',
+        requestId,
         snapshot,
       });
     } catch (error) {
-      this.postKconfigError(webview, error);
+      this.postKconfigError(webview, error, requestId);
     }
   }
 
-  private async handlePreviewKconfigChanges(changes: KconfigChange[], webview: vscode.Webview): Promise<void> {
+  private async handlePreviewKconfigChanges(
+    changes: KconfigChange[],
+    webview: vscode.Webview,
+    requestId: number
+  ): Promise<void> {
     try {
       const snapshot = await this.kconfigService.previewChanges(changes);
       webview.postMessage({
         command: 'kconfigSnapshot',
+        requestId,
         snapshot,
       });
     } catch (error) {
-      this.postKconfigError(webview, error);
+      this.postKconfigError(webview, error, requestId);
     }
   }
 
@@ -717,10 +723,6 @@ export class VueWebviewProvider {
           message: vscode.l10n.t('Configuration saved.'),
         });
         webview.postMessage({
-          command: 'kconfigSnapshot',
-          snapshot,
-        });
-        webview.postMessage({
           command: 'kconfigTaskFinished',
           taskId,
           success: true,
@@ -740,7 +742,6 @@ export class VueWebviewProvider {
           success: false,
           message,
         });
-        this.postKconfigError(webview, error);
       }
     })();
   }
@@ -759,9 +760,10 @@ export class VueWebviewProvider {
     }
   }
 
-  private postKconfigError(webview: vscode.Webview, error: unknown): void {
+  private postKconfigError(webview: vscode.Webview, error: unknown, requestId?: number): void {
     webview.postMessage({
       command: 'kconfigError',
+      requestId,
       message: this.getErrorMessage(error),
     });
   }

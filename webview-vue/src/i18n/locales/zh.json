@@ -659,7 +659,8 @@
     },
     "values": {
       "enabled": "启用",
-      "disabled": "关闭"
+      "disabled": "关闭",
+      "noChoiceOptions": "没有可选的选项"
     },
     "details": {
       "title": "详情",

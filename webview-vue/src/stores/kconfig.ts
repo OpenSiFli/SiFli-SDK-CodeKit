@@ -1,7 +1,8 @@
-import { computed, ref } from 'vue';
+import { computed, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import { i18n } from '@/i18n';
 import { onMessage, postMessage } from '@/services/vscodeBridge';
+import { applyChoiceSelection } from '@/utils/menuconfigContentRows';
 import type { KconfigChange, KconfigNode, KconfigSnapshot } from '@/types';
 
 type KconfigTaskLevel = 'info' | 'warn' | 'error';
@@ -29,11 +30,22 @@ export const useKconfigStore = defineStore('kconfig', () => {
   const error = ref('');
   const logs = ref<KconfigTaskLog[]>([]);
   const changes = ref<Record<string, string>>({});
+  const savedSnapshot = shallowRef<KconfigSnapshot | null>(null);
   let initialized = false;
+  let latestSnapshotRequest = 0;
 
   const flatNodes = computed(() => (snapshot.value ? flattenNodes(snapshot.value.nodes) : []));
+  const baseline = computed(() => {
+    const values: Record<string, string> = {};
+    for (const node of flattenNodes(savedSnapshot.value?.nodes ?? [])) {
+      if (node.symbol) {
+        values[node.symbol] = node.value;
+      }
+    }
+    return values;
+  });
   const changedCount = computed(() => Object.keys(changes.value).length);
-  const dirty = computed(() => changedCount.value > 0 || !!snapshot.value?.dirty);
+  const dirty = computed(() => changedCount.value > 0);
 
   function initializeMessaging() {
     if (initialized) {
@@ -41,18 +53,32 @@ export const useKconfigStore = defineStore('kconfig', () => {
     }
     initialized = true;
 
-    onMessage<{ snapshot: KconfigSnapshot }>('kconfigSnapshot', payload => {
+    onMessage<{ requestId: number; snapshot: KconfigSnapshot }>('kconfigSnapshot', payload => {
+      if (payload.requestId !== latestSnapshotRequest) {
+        return;
+      }
       snapshot.value = payload.snapshot;
-      loading.value = false;
-      previewing.value = false;
       error.value = '';
+      if (loading.value) {
+        loading.value = false;
+        savedSnapshot.value = payload.snapshot;
+        if (dirty.value) {
+          previewChanges();
+        }
+      } else {
+        previewing.value = false;
+      }
     });
 
-    onMessage<{ message: string }>('kconfigError', payload => {
+    onMessage<{ requestId?: number; message: string }>('kconfigError', payload => {
+      if (payload.requestId !== undefined) {
+        if (payload.requestId !== latestSnapshotRequest) {
+          return;
+        }
+        loading.value = false;
+        previewing.value = false;
+      }
       error.value = payload.message;
-      loading.value = false;
-      previewing.value = false;
-      saving.value = false;
     });
 
     onMessage<{ taskId: string; title: string }>('kconfigTaskStarted', payload => {
@@ -84,6 +110,9 @@ export const useKconfigStore = defineStore('kconfig', () => {
       }
       if (payload.success) {
         changes.value = {};
+        if (payload.snapshot) {
+          savedSnapshot.value = payload.snapshot;
+        }
         error.value = '';
       } else {
         error.value = payload.message ?? i18n.global.t('menuconfig.errors.saveFailed');
@@ -92,20 +121,32 @@ export const useKconfigStore = defineStore('kconfig', () => {
   }
 
   function fetchSnapshot() {
+    if (saving.value) {
+      return;
+    }
     initializeMessaging();
     loading.value = true;
     error.value = '';
-    postMessage({ command: 'getKconfigSnapshot' });
+    previewing.value = false;
+    postMessage({ command: 'getKconfigSnapshot', requestId: ++latestSnapshotRequest });
   }
 
   function setChange(symbol: string, value: string) {
-    if (!symbol) {
+    if (!symbol || saving.value) {
       return;
     }
-    changes.value = {
-      ...changes.value,
-      [symbol]: value,
-    };
+    changes.value = applyChoiceSelection(changes.value, flatNodes.value, symbol, value, baseline.value);
+    if (loading.value) {
+      // The refresh handler will preview these edits against the newly loaded configuration.
+      return;
+    }
+    if (!dirty.value && savedSnapshot.value) {
+      latestSnapshotRequest += 1;
+      snapshot.value = savedSnapshot.value;
+      previewing.value = false;
+      error.value = '';
+      return;
+    }
     previewChanges();
   }
 
@@ -115,12 +156,20 @@ export const useKconfigStore = defineStore('kconfig', () => {
     error.value = '';
     postMessage({
       command: 'previewKconfigChanges',
+      requestId: ++latestSnapshotRequest,
       changes: serializeChanges(),
     });
   }
 
   function saveChanges() {
     initializeMessaging();
+    if (saving.value) {
+      return;
+    }
+    latestSnapshotRequest += 1;
+    loading.value = false;
+    previewing.value = false;
+    saving.value = true;
     error.value = '';
     postMessage({
       command: 'saveKconfigChanges',
