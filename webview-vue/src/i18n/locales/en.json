@@ -659,7 +659,8 @@
     },
     "values": {
       "enabled": "Enabled",
-      "disabled": "Disabled"
+      "disabled": "Disabled",
+      "noChoiceOptions": "No matching options"
     },
     "details": {
       "title": "Details",
